@@ -1,0 +1,21 @@
+# Never commit router flash dumps, private backups, or credentials
+backups/
+drive-backup/
+local-backups/
+*.bin
+*.img
+*.tar.gz
+*.tgz
+*.bak
+*.log
+*.env
+.env*
+secrets*
+
+# OS / Editor artifacts
+.DS_Store
+._*
+__pycache__/
+*.pyc
+.vscode/
+.idea/
