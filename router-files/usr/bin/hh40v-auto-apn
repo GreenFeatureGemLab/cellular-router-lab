@@ -1,0 +1,307 @@
+#!/bin/sh
+# Automatic SIM MCC/MNC detection & APN configuration for Alcatel HH40V (MDM9207) on OpenWrt 25.12+
+# Supports North Macedonia (MCC 294) and Germany (MCC 262) carriers.
+
+PROFILES_FILE="/etc/hh40v/apn_profiles.tsv"
+STATUS_FILE="/tmp/hh40v_apn_status.txt"
+LOCK_FILE="/var/lock/hh40v-auto-apn.flock"
+AT_USB_IF="/sys/bus/usb/devices/1-1:1.4"
+
+log_msg() {
+    logger -t hh40v-apn "$1"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+}
+
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    log_msg "Bereits aktiv (Lock vorhanden), beende."
+    exit 0
+fi
+
+ensure_at_device() {
+    local i=0
+    while [ ! -d "$AT_USB_IF" ] && [ "$i" -lt 20 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    [ -d "$AT_USB_IF" ] || return 1
+
+    if ! ls "$AT_USB_IF"/ttyUSB* >/dev/null 2>&1; then
+        echo "1bbb 0196" > /sys/bus/usb-serial/drivers/option1/new_id 2>/dev/null || true
+        sleep 2
+    fi
+
+    local tty_dir
+    tty_dir="$(ls -d "$AT_USB_IF"/ttyUSB*/tty/ttyUSB* 2>/dev/null | head -n 1)"
+    [ -n "$tty_dir" ] || return 1
+
+    local dev_name="/dev/$(basename "$tty_dir")"
+    if [ -f "$dev_name" ] && [ ! -c "$dev_name" ]; then
+        rm -f "$dev_name"
+    fi
+    if [ ! -c "$dev_name" ] && [ -r "$tty_dir/dev" ]; then
+        local majmin maj min
+        majmin="$(cat "$tty_dir/dev")"
+        maj="${majmin%%:*}"
+        min="${majmin##*:}"
+        mknod -m 660 "$dev_name" c "$maj" "$min"
+    fi
+    [ -c "$dev_name" ] || return 1
+    echo "$dev_name"
+}
+
+at_cmd() {
+    local dev="$1"
+    local cmd="$2"
+    local wait_s="${3:-1}"
+    {
+        printf "ATE0\r"
+        sleep 1
+        printf "%s\r" "$cmd"
+        sleep "$wait_s"
+    } | socat -t 1 -T 1 - "$dev,raw,echo=0" 2>/dev/null | tr -d '\r'
+}
+
+lookup_profile() {
+    local imsi="$1"
+    local m6="${imsi%"${imsi#??????}"}"
+    local m5="${imsi%"${imsi#?????}"}"
+    local line key=""
+
+    [ -f "$PROFILES_FILE" ] || return 1
+    for key in "$m6" "$m5"; do
+        line="$(awk -F '\t' -v k="$key" '!/^#/ && NF>=4 && $1==k {print $0; exit}' "$PROFILES_FILE")"
+        if [ -n "$line" ]; then
+            echo "$line"
+            return 0
+        fi
+    done
+    return 1
+}
+
+has_active_pdp_ip() {
+    local dev="$1"
+    local out
+    out="$(at_cmd "$dev" "AT+CGPADDR=1,2,3,4" 1)"
+    echo "$out" | awk -F ',' '/^\+CGPADDR: [0-9]+,/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $2 != "0.0.0.0" {found=1} END {exit !found}'
+}
+
+reload_usb_wan() {
+    local ifaces iface
+    ifaces="$(uci show network 2>/dev/null | awk -F '.' '/\.device=.usb0./ {print $2}')"
+    for iface in $ifaces; do
+        ifup "$iface" 2>/dev/null || true
+    done
+}
+
+write_apn_config() {
+    local dev="$1"
+    local apn="$2"
+    local user="$3"
+    local pass="$4"
+    local auth_cmd="AT\$QCPDPP=1,0"
+
+    if [ -n "$user" ] && [ -n "$pass" ]; then
+        auth_cmd="AT\$QCPDPP=1,3,\"$pass\",\"$user\""
+    fi
+
+    log_msg "Setze APN='$apn' (Auth=$( [ -n "$user" ] && echo 'PAP/CHAP' || echo 'None' ))..."
+    {
+        printf "ATE0\r"
+        sleep 1
+        printf "AT+CGDCONT=1,\"IPV4V6\",\"%s\"\r" "$apn"
+        sleep 1
+        printf "%s\r" "$auth_cmd"
+        sleep 1
+    } | socat -t 1 -T 1 - "$dev,raw,echo=0" >/dev/null 2>&1
+}
+
+apply_apn_and_reattach() {
+    local dev="$1"
+    local apn="$2"
+    local user="$3"
+    local pass="$4"
+
+    write_apn_config "$dev" "$apn" "$user" "$pass"
+
+    log_msg "Starte Modem-Funkteil neu (AT+CFUN=0 -> AT+CFUN=1)..."
+    at_cmd "$dev" "AT+CFUN=0" 2 >/dev/null
+    sleep 2
+    at_cmd "$dev" "AT+CFUN=1" 2 >/dev/null
+
+    local t=0
+    while [ "$t" -lt 35 ]; do
+        local reg
+        reg="$(at_cmd "$dev" "AT+CEREG?" 1)"
+        if echo "$reg" | grep -qE '\+CEREG: [0-9]+,(1|5)'; then
+            if has_active_pdp_ip "$dev"; then
+                log_msg "Modem registriert und PDP-IP aktiv fuer APN '$apn'."
+                reload_usb_wan
+                return 0
+            fi
+        fi
+        sleep 3
+        t=$((t + 3))
+    done
+    log_msg "Warnung: Nach 35s keine aktive PDP-IP fuer APN '$apn'."
+    return 1
+}
+
+ATDEV="$(ensure_at_device)" || {
+    log_msg "FEHLER: AT-Port ($AT_USB_IF) nicht gefunden."
+    exit 1
+}
+log_msg "AT-Port bereit: $ATDEV"
+
+FORCE_RUN=0
+PREPARE_ONLY=0
+case "${1:-}" in
+    --force) FORCE_RUN=1 ;;
+    --prepare) FORCE_RUN=1; PREPARE_ONLY=1 ;;
+esac
+
+if [ "$FORCE_RUN" -eq 0 ]; then
+    TRM_EN="$(uci -q get travelmate.global.trm_enabled 2>/dev/null || echo 0)"
+    if [ -f /etc/hh40v/lte_manual_off ] || [ -f /etc/hh40v/lte_disabled ]; then
+        log_msg "LTE deaktiviert (Flag vorhanden), halte Modem in AT+CFUN=4."
+        at_cmd "$ATDEV" "AT+CFUN=4" 1 >/dev/null
+        exit 0
+    elif [ "$TRM_EN" = "1" ]; then
+        log_msg "Travelmate aktiv (Prio 1): halte LTE im Boot-Standby (AT+CFUN=4, 45s Failover ueber hh40v-front-led)."
+        at_cmd "$ATDEV" "AT+CFUN=4" 1 >/dev/null
+        exit 0
+    fi
+fi
+
+# SIM PIN pruefen & IMSI direkt mit abfragen (spart 1 AT-Zyklus im Standardfall)
+PIN_CIMI="$(at_cmd "$ATDEV" "AT+CPIN?;+CIMI" 1)"
+if echo "$PIN_CIMI" | grep -q "SIM PIN"; then
+    CFG_PIN="$(uci -q get hh40v.modem.pin 2>/dev/null || true)"
+    if [ -n "$CFG_PIN" ]; then
+        log_msg "Entsperre SIM-PIN..."
+        at_cmd "$ATDEV" "AT+CPIN=\"$CFG_PIN\"" 2 >/dev/null
+        sleep 2
+        PIN_CIMI=""
+    else
+        log_msg "HINWEIS: SIM verlangt PIN, keine PIN in uci hh40v.modem.pin hinterlegt."
+        exit 1
+    fi
+fi
+
+# IMSI lesen (Fallback-Schleife nur falls oben noch nicht erhalten)
+IMSI="$(echo "$PIN_CIMI" | grep -E '^[0-9]{14,16}$' | head -n 1)"
+try=0
+while [ -z "$IMSI" ] && [ "$try" -lt 10 ]; do
+    IMSI="$(at_cmd "$ATDEV" "AT+CIMI" 1 | grep -E '^[0-9]{14,16}$' | head -n 1)"
+    [ -n "$IMSI" ] && break
+    sleep 2
+    try=$((try + 1))
+done
+if [ -z "$IMSI" ]; then
+    log_msg "FEHLER: Keine IMSI lesbar (keine SIM eingelegt oder Modem beschaeftigt)."
+    exit 1
+fi
+
+IMSI_MASKED="${IMSI%"${IMSI#?????}"}**********"
+
+PROFILE="$(lookup_profile "$IMSI")" || {
+    MCCMNC_UNK="${IMSI%"${IMSI#?????}"}"
+    log_msg "Unbekannte IMSI-Basis '$MCCMNC_UNK' - belasse aktuelle Modem-Konfiguration."
+    cat <<EOF > "$STATUS_FILE"
+TIME=$(date '+%Y-%m-%d %H:%M:%S')
+ATDEV=$ATDEV
+IMSI=$IMSI_MASKED
+MCCMNC=$MCCMNC_UNK
+STATUS=UNKNOWN_OPERATOR_UNCHANGED
+EOF
+    exit 0
+}
+
+MCCMNC="$(printf '%s' "$PROFILE" | awk -F '\t' '{print $1}')"
+COUNTRY="$(printf '%s' "$PROFILE" | awk -F '\t' '{print $2}')"
+OPERATOR="$(printf '%s' "$PROFILE" | awk -F '\t' '{print $3}')"
+APN="$(printf '%s' "$PROFILE" | awk -F '\t' '{print $4}')"
+USER="$(printf '%s' "$PROFILE" | awk -F '\t' '{print $5}')"
+PASS="$(printf '%s' "$PROFILE" | awk -F '\t' '{print $6}')"
+FB_APN="$(printf '%s' "$PROFILE" | awk -F '\t' '{print $7}')"
+FB_USER="$(printf '%s' "$PROFILE" | awk -F '\t' '{print $8}')"
+FB_PASS="$(printf '%s' "$PROFILE" | awk -F '\t' '{print $9}')"
+
+log_msg "SIM erkannt: $OPERATOR ($COUNTRY, MCC/MNC=$MCCMNC, IMSI=$IMSI_MASKED)"
+
+ACTIVE_APN="$APN"
+RESULT="ALREADY_OK"
+COPS_CUR=""
+CGPADDR_CUR=""
+
+if [ "$PREPARE_ONLY" -eq 1 ]; then
+    write_apn_config "$ATDEV" "$APN" "$USER" "$PASS"
+    RESULT="PREPARED"
+    log_msg "APN '$APN' im Standby vorbereitet (kein Modem-Neustart)."
+else
+    CUR_CGDCONT="$(at_cmd "$ATDEV" "AT+CGDCONT?" 1 | grep '^+CGDCONT: 1,' | head -n 1)"
+    CUR_APN="$(printf '%s' "$CUR_CGDCONT" | awk -F '"' '{print $4}')"
+    CUR_QCPDPP="$(at_cmd "$ATDEV" "AT\$QCPDPP?" 1 | grep '^\$QCPDPP: 1,' | head -n 1)"
+    CUR_AUTH="$(printf '%s' "$CUR_QCPDPP" | awk -F ',' '{print $2}')"
+
+    WANT_AUTH="0"
+    [ -n "$USER" ] && [ -n "$PASS" ] && WANT_AUTH="non0"
+
+    AUTH_OK=0
+    if [ "$WANT_AUTH" = "0" ] && [ "$CUR_AUTH" = "0" ]; then
+        AUTH_OK=1
+    elif [ "$WANT_AUTH" = "non0" ] && [ -n "$CUR_AUTH" ] && [ "$CUR_AUTH" != "0" ]; then
+        AUTH_OK=1
+    fi
+
+    PDP_READY=0
+    if [ "$CUR_APN" = "$APN" ] && [ "$AUTH_OK" -eq 1 ]; then
+        CFUN_CUR="$(at_cmd "$ATDEV" "AT+CFUN?" 1 | grep -oE '\+CFUN: [0-9]+' | head -n 1 || true)"
+        if [ "$CFUN_CUR" = "+CFUN: 1" ]; then
+            w=0
+            while [ "$w" -le 26 ]; do
+                if has_active_pdp_ip "$ATDEV"; then
+                    PDP_READY=1
+                    break
+                fi
+                sleep 2
+                w=$((w + 2))
+            done
+        elif has_active_pdp_ip "$ATDEV"; then
+            PDP_READY=1
+        fi
+    fi
+
+    if [ "$PDP_READY" -eq 1 ]; then
+        log_msg "APN '$APN' und PDP-Verbindung bereits aktiv - kein Modem-Neustart noetig."
+    else
+        if apply_apn_and_reattach "$ATDEV" "$APN" "$USER" "$PASS"; then
+            RESULT="APPLIED_PRIMARY"
+        elif [ -n "$FB_APN" ]; then
+            log_msg "Primarer APN '$APN' ohne IP - versuche Fallback-APN '$FB_APN'..."
+            if apply_apn_and_reattach "$ATDEV" "$FB_APN" "$FB_USER" "$FB_PASS"; then
+                ACTIVE_APN="$FB_APN"
+                RESULT="APPLIED_FALLBACK"
+            else
+                RESULT="FAILED_NO_IP"
+            fi
+        else
+            RESULT="FAILED_NO_IP"
+        fi
+    fi
+    COPS_CUR="$(at_cmd "$ATDEV" "AT+COPS?" 1 | grep '^+COPS:' | head -n 1)"
+    CGPADDR_CUR="$(at_cmd "$ATDEV" "AT+CGPADDR=1,2" 1 | tr '\n' ' ')"
+fi
+cat <<EOF > "$STATUS_FILE"
+TIME=$(date '+%Y-%m-%d %H:%M:%S')
+ATDEV=$ATDEV
+IMSI=$IMSI_MASKED
+MCCMNC=$MCCMNC
+COUNTRY=$COUNTRY
+OPERATOR=$OPERATOR
+ACTIVE_APN=$ACTIVE_APN
+RESULT=$RESULT
+COPS=$COPS_CUR
+CGPADDR=$CGPADDR_CUR
+EOF
+log_msg "Fertig: RESULT=$RESULT, ACTIVE_APN=$ACTIVE_APN"

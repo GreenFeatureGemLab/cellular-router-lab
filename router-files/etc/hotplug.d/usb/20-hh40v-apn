@@ -1,0 +1,7 @@
+#!/bin/sh
+[ "$ACTION" = "add" ] || exit 0
+case "$PRODUCT" in
+    1bbb/196/*)
+        /usr/bin/hh40v-auto-apn >/dev/null 2>&1 &
+        ;;
+esac

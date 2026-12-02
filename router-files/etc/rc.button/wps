@@ -1,0 +1,59 @@
+#!/bin/sh
+[ "$ACTION" = "released" ] || exit 0
+SEEN_INT="${SEEN:-0}"
+[ "$SEEN_INT" -ge 0 ] 2>/dev/null || SEEN_INT=0
+
+if [ "$SEEN_INT" -ge 3 ]; then
+    logger -t hh40v-wps-button "WPS >=3s gehalten (seen=${SEEN_INT}s) -> ignoriert (Rucksack-Klemmschutz)"
+    exit 0
+fi
+
+CLICK_DIR="/tmp/hh40v_wps_clicks"
+LOCK="/var/lock/hh40v-wps-click.flock"
+mkdir -p "$CLICK_DIR"
+
+start_collector=0
+exec 9>"$LOCK"
+flock 9
+read -r up_raw _ < /proc/uptime 2>/dev/null || up_raw="0"
+now="${up_raw%%.*}"
+c=0
+[ -f "$CLICK_DIR/count" ] && read -r c < "$CLICK_DIR/count" 2>/dev/null || c=0
+c=$((c + 1))
+echo "$c" > "$CLICK_DIR/count"
+echo "$now" > "$CLICK_DIR/last"
+if [ ! -f "$CLICK_DIR/armed" ]; then
+    touch "$CLICK_DIR/armed"
+    start_collector=1
+fi
+exec 9>&-
+
+if [ "$start_collector" = "1" ]; then
+    (
+        sleep 2
+        while true; do
+            ready=0
+            (
+                flock 9
+                cur_c=0
+                last_t=0
+                [ -f "$CLICK_DIR/count" ] && read -r cur_c < "$CLICK_DIR/count" 2>/dev/null || cur_c=0
+                [ -f "$CLICK_DIR/last" ] && read -r last_t < "$CLICK_DIR/last" 2>/dev/null || last_t=0
+                read -r up2 _ < /proc/uptime 2>/dev/null || up2="0"
+                now2="${up2%%.*}"
+                if [ $((now2 - last_t)) -lt 1 ] && [ "$cur_c" -lt 4 ]; then
+                    exit 1
+                fi
+                echo "$cur_c" > "$CLICK_DIR/final"
+                rm -f "$CLICK_DIR/count" "$CLICK_DIR/last" "$CLICK_DIR/armed"
+                exit 0
+            ) 9>"$LOCK" && ready=1
+            [ "$ready" = "1" ] && break
+            sleep 1
+        done
+        read -r final_c < "$CLICK_DIR/final" 2>/dev/null || final_c=1
+        rm -f "$CLICK_DIR/final"
+        logger -t hh40v-wps-button "WPS erkannt: ${final_c}x kurz -> dispatch"
+        /usr/bin/hh40v-wps-lte dispatch "$final_c" >/dev/null 2>&1 &
+    ) </dev/null >/dev/null 2>&1 &
+fi

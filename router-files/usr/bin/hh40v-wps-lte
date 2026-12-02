@@ -1,0 +1,317 @@
+#!/bin/sh
+# WPS button & CLI toggle to enable/disable the HH40V LTE cellular radio (AT+CFUN=4 / AT+CFUN=1)
+# with manual lock (/etc/hh40v/lte_manual_off) and automatic failover support (auto-on / auto-off).
+
+STATE_FLAG="/etc/hh40v/lte_disabled"
+MANUAL_OFF_FLAG="/etc/hh40v/lte_manual_off"
+FORCE_LTE_FLAG="/tmp/hh40v_force_lte"
+ACK_FILE="/tmp/hh40v_led_ack"
+STATUS_FILE="/tmp/hh40v_wps_lte_status"
+LOCK_FILE="/var/lock/hh40v-wps-lte.flock"
+AT_USB_IF="/sys/bus/usb/devices/1-1:1.4"
+
+log_msg() {
+    logger -t hh40v-wps-lte "$1"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+}
+
+find_at_dev() {
+    local tty_dir dev_name
+    tty_dir="$(ls -d "$AT_USB_IF"/ttyUSB*/tty/ttyUSB* 2>/dev/null | head -n 1)"
+    if [ -z "$tty_dir" ] && [ -d "$AT_USB_IF" ]; then
+        echo "1bbb 0196" > /sys/bus/usb-serial/drivers/option1/new_id 2>/dev/null || true
+        sleep 2
+        tty_dir="$(ls -d "$AT_USB_IF"/ttyUSB*/tty/ttyUSB* 2>/dev/null | head -n 1)"
+    fi
+    [ -n "$tty_dir" ] || return 1
+    dev_name="/dev/$(basename "$tty_dir")"
+    [ -c "$dev_name" ] || return 1
+    echo "$dev_name"
+}
+
+at_cmd() {
+    local dev="$1"
+    local cmd="$2"
+    local wait_s="${3:-1}"
+    {
+        printf "ATE0\r"
+        sleep 1
+        printf "%s\r" "$cmd"
+        sleep "$wait_s"
+    } | socat -t 1 -T 1 - "$dev,raw,echo=0" 2>/dev/null | tr -d '\r'
+}
+
+write_status() {
+    local state="$1"
+    local cfun="${2:-unknown}"
+    local manual="0"
+    [ -f "$MANUAL_OFF_FLAG" ] && manual="1"
+    cat > "$STATUS_FILE" <<EOF
+TIME=$(date '+%Y-%m-%d %H:%M:%S')
+LTE_STATE=$state
+LTE_MANUAL_OFF=$manual
+AT_CFUN=$cfun
+EOF
+}
+
+send_diag_led() {
+    local cmd_str="$1"
+    local json="{\"jsonrpc\":\"2.0\",\"method\":\"jrd_diag_led_handle\",\"params\":{\"cmd\":\"${cmd_str}\"},\"id\":\"1.1\"}"
+    local json_len total_len b2 b3
+    json_len=${#json}
+    total_len=$((44 + json_len))
+    b2=$(printf '%03o' $((total_len / 256)))
+    b3=$(printf '%03o' $((total_len % 256)))
+    (printf "\\160\\141\\143\\153\\000\\000\\${b2}\\${b3}\\000\\000\\000\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000%s" "$json"; sleep 1) \
+        | socat -T 1 - "TCP:192.168.225.1:2016,connect-timeout=2" 2>/dev/null \
+        | tr -cd ' -~' \
+        | grep -q '"result"'
+}
+
+sync_lte_route() {
+    local mode="$1"
+    local src metric="30"
+    if [ "$mode" = "on" ]; then
+        if [ -f "$FORCE_LTE_FLAG" ]; then
+            metric="5"
+            ip route del default dev usb0 metric 30 2>/dev/null || true
+        else
+            ip route del default dev usb0 metric 5 2>/dev/null || true
+        fi
+        src="$(ip -4 addr show dev usb0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n 1)"
+        if [ -n "$src" ]; then
+            ip route replace default via 192.168.225.1 dev usb0 proto static src "$src" metric "$metric" 2>/dev/null || true
+        else
+            ip route replace default via 192.168.225.1 dev usb0 proto static metric "$metric" 2>/dev/null || true
+        fi
+    else
+        ip route del default dev usb0 metric 5 2>/dev/null || true
+        ip route del default dev usb0 metric 30 2>/dev/null || true
+        ip route del default dev usb0 2>/dev/null || true
+    fi
+}
+
+do_lte_off() {
+    local is_manual="$1"
+    local dev
+    mkdir -p /etc/hh40v
+    touch "$STATE_FLAG"
+    [ "$is_manual" = "1" ] && touch "$MANUAL_OFF_FLAG"
+
+    uci set network.LTE.auto="1"
+    uci set network.LTE.defaultroute="0"
+    uci set network.LTE.peerdns="0"
+    uci commit network
+    sync_lte_route off
+
+    dev="$(find_at_dev)" || {
+        log_msg "WARNUNG: AT-Port nicht gefunden, nur LTE-Route deaktiviert."
+        write_status "disabled" "no_at_dev"
+        return 0
+    }
+    at_cmd "$dev" "AT+CFUN=4" 2 >/dev/null
+    log_msg "LTE deaktiviert (manual=$is_manual, AT+CFUN=4, defaultroute=0)."
+    write_status "disabled" "4"
+
+    # Only turn off red LED directly if hh40v-front-led daemon is not managing it
+    if ! pgrep -f "/usr/bin/hh40v-front-led daemon" >/dev/null 2>&1; then
+        sleep 3
+        send_diag_led "0,LED_NET_R_74" || true
+    fi
+}
+
+do_lte_on() {
+    local is_manual="$1"
+    local dev
+    if [ "$is_manual" = "0" ] && [ -f "$MANUAL_OFF_FLAG" ]; then
+        log_msg "auto-on uebersprungen: LTE ist per WPS gesperrt."
+        return 0
+    fi
+    rm -f "$STATE_FLAG" "$MANUAL_OFF_FLAG"
+
+    uci set network.LTE.auto="1"
+    uci set network.LTE.defaultroute="1"
+    uci set network.LTE.peerdns="1"
+    uci commit network
+
+    if [ -x /usr/bin/hh40v-auto-apn ]; then
+        /usr/bin/hh40v-auto-apn --prepare >/dev/null 2>&1 || true
+    fi
+
+    dev="$(find_at_dev)" || {
+        log_msg "WARNUNG: AT-Port nicht gefunden, versuche ifup LTE."
+        if ! ubus call network.interface.LTE status 2>/dev/null | grep -q '"up": true'; then
+            ifup LTE 2>/dev/null || true
+        fi
+        sync_lte_route on
+        write_status "enabled" "no_at_dev"
+        return 0
+    }
+    at_cmd "$dev" "AT+CFUN=1" 2 >/dev/null
+    sleep 2
+    if ! ubus call network.interface.LTE status 2>/dev/null | grep -q '"up": true'; then
+        ifup LTE 2>/dev/null || true
+        sleep 2
+    fi
+    sync_lte_route on
+    log_msg "LTE aktiviert (manual=$is_manual, AT+CFUN=1, defaultroute=1)."
+    write_status "enabled" "1"
+}
+
+cmd_status() {
+    local dev cfun="unknown" lte_up="false" state="enabled" manual="0" force="0"
+    [ -f "$STATE_FLAG" ] && state="disabled"
+    [ -f "$MANUAL_OFF_FLAG" ] && manual="1"
+    [ -f "$FORCE_LTE_FLAG" ] && force="1"
+    if dev="$(find_at_dev)"; then
+        cfun="$(at_cmd "$dev" "AT+CFUN?" 1 | grep -oE '\+CFUN: [0-9]+' | head -n 1 || echo unknown)"
+    fi
+    lte_up="$(ubus call network.interface.LTE status 2>/dev/null | jsonfilter -e '@.up' || echo false)"
+    echo "LTE_STATE=$state MANUAL_OFF=$manual FORCE_LTE=$force LTE_IF_UP=$lte_up $cfun"
+    [ -f "$STATUS_FILE" ] && cat "$STATUS_FILE"
+}
+
+has_primary_uplink() {
+    if ubus call network.interface.trm_wwan status 2>/dev/null | grep -q '"up": true' \
+       && ip route 2>/dev/null | grep -q 'dev phy0-sta0'; then
+        return 0
+    fi
+    if ubus call network.interface.wan status 2>/dev/null | grep -q '"up": true' \
+       && [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null || echo 0)" = "1" ]; then
+        return 0
+    fi
+    return 1
+}
+
+# 2x click (LED night mode) needs no AT lock and should respond immediately
+if [ "${1:-}" = "dispatch" ] && [ "${2:-0}" = "2" ]; then
+    log_msg "WPS 2x: LED-Nachtmodus umschalten."
+    /usr/bin/hh40v-front-led leds toggle >/dev/null 2>&1 || true
+    exit 0
+fi
+
+TOGGLE_LOCK="/var/lock/hh40v-wps-toggle.flock"
+case "${1:-toggle}" in
+    toggle-btn)
+        exec 8>"$TOGGLE_LOCK"
+        if ! flock -n 8; then
+            log_msg "WPS-Tastendruck ignoriert: Umschaltung laeuft noch."
+            exit 0
+        fi
+        ;;
+    dispatch)
+        exec 8>"$TOGGLE_LOCK"
+        if ! flock -n 8; then
+            log_msg "WPS ${2:-?}x ignoriert: Umschaltung laeuft noch."
+            exit 0
+        fi
+        ;;
+    toggle|on|off|auto-on|auto-off)
+        exec 8>"$TOGGLE_LOCK"
+        _tlock_i=0
+        while ! flock -n 8; do
+            _tlock_i=$((_tlock_i + 1))
+            if [ "$_tlock_i" -ge 15 ]; then
+                log_msg "Toggle-Lock belegt, breche ab."
+                exit 1
+            fi
+            sleep 1
+        done
+        ;;
+esac
+
+exec 9>"$LOCK_FILE"
+_lock_i=0
+while ! flock -n 9; do
+    _lock_i=$((_lock_i + 1))
+    if [ "$_lock_i" -ge 15 ]; then
+        log_msg "Lock belegt, breche ab."
+        exit 1
+    fi
+    sleep 1
+done
+
+do_toggle_standard() {
+    if [ -f "$STATE_FLAG" ]; then
+        do_lte_on 1
+        echo "unlock" > "$ACK_FILE"
+    else
+        do_lte_off 1
+        echo "lock" > "$ACK_FILE"
+    fi
+}
+
+do_force_lte_toggle() {
+    if [ ! -f "$FORCE_LTE_FLAG" ]; then
+        touch "$FORCE_LTE_FLAG"
+        log_msg "WPS 3x: Master-Override SIM/LTE EIN (metric 5, uebersteuert Prio 1)."
+        if [ -f "$STATE_FLAG" ]; then
+            do_lte_on 1
+        else
+            rm -f "$MANUAL_OFF_FLAG"
+            sync_lte_route on
+        fi
+    else
+        rm -f "$FORCE_LTE_FLAG"
+        log_msg "WPS 3x: Master-Override SIM/LTE AUS (zurueck auf Serien-Prio)."
+        if has_primary_uplink; then
+            do_lte_off 0
+        else
+            sync_lte_route on
+        fi
+    fi
+}
+
+do_reset_defaults() {
+    rm -f "$FORCE_LTE_FLAG" "$MANUAL_OFF_FLAG"
+    log_msg "WPS 4x: Reset aller Test-/Sperr-Flags auf Serien-Standard."
+    /usr/bin/hh40v-front-led leds on >/dev/null 2>&1 || true
+    if has_primary_uplink; then
+        [ -f "$STATE_FLAG" ] || do_lte_off 0
+    else
+        if [ -f "$STATE_FLAG" ]; then
+            do_lte_on 0
+        else
+            sync_lte_route on
+        fi
+    fi
+    echo "unlock" > "$ACK_FILE"
+}
+
+case "${1:-toggle}" in
+    toggle|toggle-btn)
+        do_toggle_standard
+        ;;
+    dispatch)
+        case "${2:-1}" in
+            1) do_toggle_standard ;;
+            3) do_force_lte_toggle ;;
+            4) do_reset_defaults ;;
+            *)
+                log_msg "WPS ${2:-?}x: nicht belegt (ignoriert)."
+                ;;
+        esac
+        ;;
+    on)
+        do_lte_on 1
+        ;;
+    off)
+        do_lte_off 1
+        ;;
+    auto-on)
+        do_lte_on 0
+        ;;
+    auto-off)
+        do_lte_off 0
+        ;;
+    status)
+        cmd_status
+        ;;
+    off-led)
+        send_diag_led "0,LED_NET_R_74"
+        ;;
+    *)
+        echo "Usage: $0 {toggle|toggle-btn|dispatch <1..4>|on|off|auto-on|auto-off|status|off-led}" >&2
+        exit 1
+        ;;
+esac

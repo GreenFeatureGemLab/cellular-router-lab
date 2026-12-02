@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>HH40V OpenWrt 25.12.5 Engineering Lab</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel-alt: #162033;
+      --border: #263449;
+      --text: #e5edf7;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #34d399;
+      --warn: #f87171;
+      --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: radial-gradient(circle at top right, #172554 0%, var(--bg) 42%);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .wrap {
+      max-width: 1060px;
+      margin: 0 auto;
+      padding: 36px 20px 64px;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 24px;
+      margin-bottom: 28px;
+    }
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .badge {
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--accent);
+    }
+    .badge.green { color: var(--accent-2); }
+    h1 {
+      margin: 0 0 10px;
+      font-size: clamp(1.8rem, 4vw, 2.5rem);
+      letter-spacing: -0.02em;
+    }
+    .lead {
+      color: var(--muted);
+      font-size: 1.05rem;
+      max-width: 780px;
+      margin: 0;
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+      margin: 26px 0 34px;
+    }
+    .stat {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .stat .val {
+      font-size: 1.55rem;
+      font-weight: 700;
+      color: var(--accent-2);
+    }
+    .stat .lbl {
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+    h2 {
+      font-size: 1.35rem;
+      margin: 34px 0 14px;
+      color: #f8fafc;
+      border-left: 3px solid var(--accent);
+      padding-left: 10px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+    }
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 1.05rem;
+      color: var(--accent);
+    }
+    .card p, .card li {
+      color: var(--muted);
+      font-size: 0.93rem;
+    }
+    .card ul {
+      margin: 8px 0 0;
+      padding-left: 18px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      font-size: 0.9rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      background: var(--panel-alt);
+      color: #f8fafc;
+      font-weight: 600;
+    }
+    tr:last-child td { border-bottom: none; }
+    code {
+      font-family: var(--mono);
+      font-size: 0.85em;
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      padding: 1px 6px;
+      border-radius: 5px;
+      color: #bae6fd;
+    }
+    pre {
+      margin: 10px 0 0;
+      padding: 14px 16px;
+      background: #090e1a;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.85rem;
+      color: #cbd5e1;
+    }
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+    a:hover { text-decoration: underline; }
+    .warn {
+      border-left: 4px solid var(--warn);
+      background: #1f1419;
+      padding: 12px 16px;
+      border-radius: 8px;
+      color: #fecaca;
+      font-size: 0.92rem;
+      margin-top: 16px;
+    }
+    .doc-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .btn {
+      display: inline-block;
+      padding: 8px 14px;
+      border-radius: 8px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 0.9rem;
+      font-weight: 500;
+    }
+    .btn:hover {
+      border-color: var(--accent);
+      text-decoration: none;
+    }
+    footer {
+      margin-top: 44px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.84rem;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="badge-row">
+        <span class="badge">GreenFeatureGemLab / cellular-router-lab</span>
+        <span class="badge">Module 01 · OpenWrt 25.12.5 (ath79)</span>
+        <span class="badge green">Production Verified · Sanitized Public Build</span>
+      </div>
+      <h1>Cellular Router Lab &mdash; Alcatel LinkHub HH40V</h1>
+      <p class="lead">
+        Empirical reverse-engineering, macOS-safe flashing utilities, dual-SoC LED synchronization, and deterministic LTE failover automation for the Alcatel LinkHub HUB40 / HH40V &mdash; plus upcoming UART &amp; security labs for Askey <code>RTL0082VW</code> and Brovi <code>H153-381</code>.
+      </p>
+    </header>
+
+    <section class="stats">
+      <div class="stat">
+        <div class="val">+113%</div>
+        <div class="lbl">Client download speed via nftables <code>flow_offloading=1</code> (782 KB/s &rarr; 1.67 MB/s)</div>
+      </div>
+      <div class="stat">
+        <div class="val">10 / 10 PASS</div>
+        <div class="lbl">Zero-reboot modem wakes using <code>--prepare</code> in <code>AT+CFUN=4</code> (15–17s to IP)</div>
+      </div>
+      <div class="stat">
+        <div class="val">162 &rarr; 41</div>
+        <div class="lbl">Daemon process forks per 10s on single-core MIPS <code>24Kc</code></div>
+      </div>
+      <div class="stat">
+        <div class="val">0 Drops</div>
+        <div class="lbl">Wi-Fi stations stay connected during LTE toggles (no <code>network reload</code>)</div>
+      </div>
+    </section>
+
+    <h2>Dual-SoC Hardware Findings</h2>
+    <div class="grid-2">
+      <div class="card">
+        <h3>QCA9531 (OpenWrt Core)</h3>
+        <ul>
+          <li><code>MIPS 24Kc</code> @ <code>ath79/generic</code>, 4.3 MB SquashFS + 7.9 MB <code>/overlay</code> (<code>mtd6</code>).</li>
+          <li>Exposes only <code>blue:wifi</code> in <code>/sys/class/leds</code> and two Linux GPIOs: <code>wps</code> (<code>gpio-528</code>) and <code>reset</code> (<code>gpio-529</code>).</li>
+          <li>Front Power button is wired to the hardware <code>PMD9607</code> PMIC reset timer (~3s rail cut / ~1.5s power-on) outside OpenWrt visibility.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>MDM9207 (LTE + Smallboard)</h3>
+        <ul>
+          <li>Enumerates as Alcatel <code>1bbb:0196</code> (RNDIS <code>usb0</code> + <code>ttyUSB0..2</code>; QMI/MBIM hidden).</li>
+          <li>Manages Power, Net R/B, Signal 1–3, Front LAN, and Front WAN LEDs behind a JSON-RPC TCP socket on <code>192.168.225.1:2016</code>.</li>
+          <li><code>hh40v-front-led</code> streams 44-byte <code>pack</code>-framed packets over a persistent <code>socat</code> + FIFO pipe and updates <code>ethWanStatus</code> only on state change.</li>
+        </ul>
+      </div>
+    </div>
+
+    <h2>WPS Multi-Click Controls (<code>gpio-528</code>)</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>WPS Gesture</th>
+          <th>Behavior</th>
+          <th>Implementation Detail</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>1&times;</code> short</td>
+          <td>LTE On / Off toggle</td>
+          <td>Sets/clears <code>/etc/hh40v/lte_manual_off</code>, runs <code>--prepare</code> in <code>AT+CFUN=4</code> before <code>AT+CFUN=1</code>, syncs routes via <code>ip route replace</code>.</td>
+        </tr>
+        <tr>
+          <td><code>2&times;</code> short</td>
+          <td>LED night mode toggle</td>
+          <td>Bypasses AT lock for instant response; blanks both <code>QCA9531</code> and <code>MDM9207</code> LEDs.</td>
+        </tr>
+        <tr>
+          <td><code>3&times;</code> short</td>
+          <td>Force-LTE override</td>
+          <td>Creates <code>/tmp/hh40v_force_lte</code> and promotes <code>usb0</code> to <code>metric 5</code> ahead of Travelmate Wi-Fi.</td>
+        </tr>
+        <tr>
+          <td><code>4&times;</code> short</td>
+          <td>Reset to default policy</td>
+          <td>Clears override/manual locks, re-enables LEDs, restores Prio-1 uplink or LTE fallback.</td>
+        </tr>
+        <tr>
+          <td><code>&ge; 3s</code> hold</td>
+          <td>Ignored (Backpack Guard)</td>
+          <td>Protects against unintended cellular activation when carried in a bag.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>Quick Start &amp; Documentation</h2>
+    <div class="card">
+      <p>All tools in this public export are generic and sanitized—no router backups, flash dumps, MAC addresses, or Wi-Fi keys are included.</p>
+      <pre>python3 tools/enable_sshd.py configure.bin configure_sshd.bin
+python3 tools/deploy_suite.py --host 192.168.1.1 --apply-tuning
+python3 tools/mirror_backup.py --host 192.168.1.1 --output-dir ./backups</pre>
+      <div class="doc-links">
+        <a class="btn" href="architecture-and-pmic.md">Architecture &amp; PMIC Notes</a>
+        <a class="btn" href="led-and-button-matrix.md">8-Scenario LED Matrix</a>
+        <a class="btn" href="tuning-and-benchmarks.md">Tuning &amp; Benchmarks</a>
+      </div>
+      <div class="warn">
+        <strong>Flash Safety Rule:</strong> Never flash without verifying <code>/proc/mtd</code> and keeping a local backup of <code>mtd0</code>–<code>mtd7</code>. Never copy <code>mtd7</code> (<code>art</code>) across different routers—it stores device-specific MACs and radio calibration data.
+      </div>
+    </div>
+
+    <footer>
+      <span>Alcatel LinkHub HH40V · OpenWrt 25.12.5 Lab</span>
+      <span>MIT License · Sanitized Generic Public Export</span>
+    </footer>
+  </div>
+</body>
+</html>

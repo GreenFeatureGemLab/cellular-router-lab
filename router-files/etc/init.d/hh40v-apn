@@ -1,0 +1,6 @@
+#!/bin/sh /etc/rc.common
+START=95
+
+start() {
+    /usr/bin/hh40v-auto-apn >/dev/null 2>&1 &
+}

@@ -1,0 +1,21 @@
+# MCCMNC	COUNTRY	OPERATOR	APN	USER	PASS	FALLBACK_APN	FALLBACK_USER	FALLBACK_PASS
+# --- North Macedonia (MCC 294) ---
+29401	MK	Makedonski Telekom / Telekabel	internet	internet	t-mobile	internet		
+29402	MK	A1 Makedonija (legacy)	internet			vipoperator	vipoperator	vipoperator
+29403	MK	A1 Makedonija	internet			vipoperator	vipoperator	vipoperator
+29404	MK	Lycamobile Macedonia	data.lycamobile.mk	lmde	plus			
+29412	MK	MTEL Macedonia	web.mtel.mk					
+# --- Germany (MCC 262) ---
+26201	DE	Telekom / Congstar / fraenk	internet.telekom	telekom	tm			
+26206	DE	Telekom Deutschland	internet.telekom	telekom	tm			
+26278	DE	Telekom Deutschland	internet.telekom	telekom	tm			
+26202	DE	Vodafone DE / LIDL Connect / Otelo	web.vodafone.de					
+26204	DE	Vodafone DE	web.vodafone.de					
+26209	DE	Vodafone DE	web.vodafone.de					
+26203	DE	O2 / Telefónica DE (E-Plus)	internet					
+26205	DE	O2 / Telefónica DE	internet					
+26207	DE	O2 / Telefónica DE / Aldi Talk / Blau	internet					
+26208	DE	O2 / Telefónica DE	internet					
+26211	DE	O2 / Telefónica DE	internet					
+26277	DE	O2 / Telefónica DE	internet					
+26223	DE	1&1 (native)	internet			web.vodafone.de		

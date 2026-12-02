@@ -1,0 +1,614 @@
+#!/bin/sh
+# 8-scenario front-panel LED state machine & 45s LTE failover controller for Alcatel HH40V.
+# Syncs QCA9531 blue:wifi GPIO with the MDM9207 smallboard LEDs (192.168.225.1:2016)
+# over a persistent TCP stream using prebuilt "pack"-framed JSON-RPC binary blobs.
+
+MODEM_IP="192.168.225.1"
+MODEM_PORT="2016"
+PKT_DIR="/tmp/hh40v_led_pkt"
+STATUS_FILE="/tmp/hh40v_front_led_status"
+DISABLED_FLAG="/etc/hh40v/leds_disabled"
+LTE_DISABLED_FLAG="/etc/hh40v/lte_disabled"
+LTE_MANUAL_OFF="/etc/hh40v/lte_manual_off"
+FORCE_LTE_FLAG="/tmp/hh40v_force_lte"
+ACK_FILE="/tmp/hh40v_led_ack"
+LTE_STATUS_FILE="/tmp/hh40v_wps_lte_status"
+AT_USB_IF="/sys/bus/usb/devices/1-1:1.4"
+LOCK_AT="/var/lock/hh40v-wps-lte.flock"
+FAILOVER_SEC=45
+
+log_msg() {
+    logger -t hh40v-front-led "$1"
+}
+
+get_uptime_sec() {
+    awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0
+}
+
+write_pkt_file() {
+    local name="$1"
+    local json="$2"
+    local json_len total_len b2 b3
+    json_len=${#json}
+    total_len=$((44 + json_len))
+    b2=$(printf '%03o' $((total_len / 256)))
+    b3=$(printf '%03o' $((total_len % 256)))
+    printf "\\160\\141\\143\\153\\000\\000\\${b2}\\${b3}\\000\\000\\000\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000%s" "$json" > "${PKT_DIR}/${name}"
+}
+
+build_pkt_cache() {
+    mkdir -p "$PKT_DIR"
+    write_pkt_file "pwr_1"   '{"jsonrpc":"2.0","method":"jrd_diag_led_handle","params":{"cmd":"255,power"},"id":"1.1"}'
+    write_pkt_file "pwr_0"   '{"jsonrpc":"2.0","method":"jrd_diag_led_handle","params":{"cmd":"0,power"},"id":"1.1"}'
+    write_pkt_file "net_b_1" '{"jsonrpc":"2.0","method":"jrd_diag_led_handle","params":{"cmd":"255,LED_NET_B_76"},"id":"1.1"}'
+    write_pkt_file "net_b_0" '{"jsonrpc":"2.0","method":"jrd_diag_led_handle","params":{"cmd":"0,LED_NET_B_76"},"id":"1.1"}'
+    write_pkt_file "net_r_1" '{"jsonrpc":"2.0","method":"jrd_diag_led_handle","params":{"cmd":"255,LED_NET_R_74"},"id":"1.1"}'
+    write_pkt_file "net_r_0" '{"jsonrpc":"2.0","method":"jrd_diag_led_handle","params":{"cmd":"0,LED_NET_R_74"},"id":"1.1"}'
+    write_pkt_file "sig1_1"  '{"jsonrpc":"2.0","method":"jrd_diag_led_handle","params":{"cmd":"255,LED_SIG_B1_77"},"id":"1.1"}'
+    write_pkt_file "sig1_0"  '{"jsonrpc":"2.0","method":"jrd_diag_led_handle","params":{"cmd":"0,LED_SIG_B1_77"},"id":"1.1"}'
+    write_pkt_file "sig2_1"  '{"jsonrpc":"2.0","method":"jrd_diag_led_handle","params":{"cmd":"255,LED_SIG_B2_78"},"id":"1.1"}'
+    write_pkt_file "sig2_0"  '{"jsonrpc":"2.0","method":"jrd_diag_led_handle","params":{"cmd":"0,LED_SIG_B2_78"},"id":"1.1"}'
+    write_pkt_file "sig3a_1" '{"jsonrpc":"2.0","method":"jrd_diag_led_handle","params":{"cmd":"255,LED_SIG_B3_75"},"id":"1.1"}'
+    write_pkt_file "sig3a_0" '{"jsonrpc":"2.0","method":"jrd_diag_led_handle","params":{"cmd":"0,LED_SIG_B3_75"},"id":"1.1"}'
+    write_pkt_file "sig3b_1" '{"jsonrpc":"2.0","method":"jrd_diag_led_handle","params":{"cmd":"255,LED_SIG_B3_79"},"id":"1.1"}'
+    write_pkt_file "sig3b_0" '{"jsonrpc":"2.0","method":"jrd_diag_led_handle","params":{"cmd":"0,LED_SIG_B3_79"},"id":"1.1"}'
+    write_pkt_file "lan_1"   '{"jsonrpc": "2.0","method": "ethWanStatus","params": {"ethlan_status": 1},"id": "10.13"}'
+    write_pkt_file "lan_0"   '{"jsonrpc": "2.0","method": "ethWanStatus","params": {"ethlan_status": 0},"id": "10.13"}'
+    write_pkt_file "wan_1"   '{"jsonrpc": "2.0","method": "ethWanStatus","params": {"ethwan_status": 1},"id": "10.13"}'
+    write_pkt_file "wan_0"   '{"jsonrpc": "2.0","method": "ethWanStatus","params": {"ethwan_status": 0},"id": "10.13"}'
+}
+
+get_lan_link() {
+    if swconfig dev switch0 show 2>/dev/null | grep -qE 'link: port:[1-4] .*link:up'; then
+        echo 1
+    else
+        echo 0
+    fi
+}
+
+get_wan_carrier() {
+    local c
+    c="$(cat /sys/class/net/eth0/carrier 2>/dev/null || echo 0)"
+    [ "$c" = "1" ] && echo 1 || echo 0
+}
+
+get_wan_up() {
+    [ "$(get_wan_carrier)" = "1" ] || { echo 0; return; }
+    if ubus call network.interface.wan status 2>/dev/null | grep -q '"up": true'; then
+        echo 1
+    else
+        echo 0
+    fi
+}
+
+get_trm_up() {
+    if ubus call network.interface.trm_wwan status 2>/dev/null | grep -q '"up": true' \
+       && ip route 2>/dev/null | grep -q 'dev phy0-sta0'; then
+        echo 1
+    else
+        echo 0
+    fi
+}
+
+get_wifi_ap() {
+    if [ -d /sys/class/net/phy0-ap0 ]; then
+        echo 1
+    else
+        echo 0
+    fi
+}
+
+get_lte_active() {
+    if [ -f "$LTE_MANUAL_OFF" ]; then
+        echo 0
+        return
+    fi
+    local dr
+    dr="$(uci -q get network.LTE.defaultroute 2>/dev/null || echo 1)"
+    if [ "$dr" = "0" ]; then
+        echo 0
+    else
+        echo 1
+    fi
+}
+
+poll_lte_rf_info() {
+    # Output: "<connected 0|1> <bars 0..3>"
+    local tty_dir dev out cfun cereg csq bars=0 conn=0
+    tty_dir="$(ls -d "$AT_USB_IF"/ttyUSB*/tty/ttyUSB* 2>/dev/null | head -n 1)"
+    if [ -z "$tty_dir" ]; then
+        echo "0 0"
+        return
+    fi
+    dev="/dev/$(basename "$tty_dir")"
+    [ -c "$dev" ] || { echo "0 0"; return; }
+
+    # Non-blocking lock check so we never contend with WPS toggle or auto-apn
+    out="$(
+        exec 9>"$LOCK_AT"
+        flock -n 9 || exit 1
+        {
+            printf "ATE0\r"
+            sleep 1
+            printf "AT+CFUN?;+CEREG?;+CSQ\r"
+            sleep 1
+        } | socat -t 1 -T 1 - "$dev,raw,echo=0" 2>/dev/null | tr -d '\r'
+    )" || { echo "KEEP"; return; }
+
+    cfun="$(echo "$out" | sed -n 's/.*+CFUN: \([0-9]*\).*/\1/p' | head -n 1)"
+    cereg="$(echo "$out" | sed -n 's/.*+CEREG: [0-9]*,\([0-9]*\).*/\1/p' | head -n 1)"
+    csq="$(echo "$out" | sed -n 's/.*+CSQ: \([0-9]*\),.*/\1/p' | head -n 1)"
+
+    if [ "$cfun" = "1" ] && { [ "$cereg" = "1" ] || [ "$cereg" = "5" ]; } \
+       && ubus call network.interface.LTE status 2>/dev/null | grep -q '"up": true'; then
+        conn=1
+        case "$csq" in
+            ''|99) bars=0 ;;
+            *)
+                if [ "$csq" -ge 20 ] 2>/dev/null; then
+                    bars=3
+                elif [ "$csq" -ge 12 ] 2>/dev/null; then
+                    bars=2
+                elif [ "$csq" -ge 2 ] 2>/dev/null; then
+                    bars=1
+                else
+                    bars=0
+                fi
+                ;;
+        esac
+    fi
+    echo "$conn $bars"
+}
+
+apply_qca_leds() {
+    local action="$1"
+    if [ "$action" = "off" ]; then
+        for led in /sys/class/leds/*; do
+            [ -d "$led" ] || continue
+            echo none > "$led/trigger" 2>/dev/null || true
+            echo 0 > "$led/brightness" 2>/dev/null || true
+        done
+    else
+        /etc/init.d/led restart >/dev/null 2>&1 || true
+        if [ -w /sys/class/leds/blue:wifi/trigger ]; then
+            echo phy0tpt > /sys/class/leds/blue:wifi/trigger 2>/dev/null || true
+        fi
+        if [ -w /sys/class/leds/ath9k-phy0/trigger ]; then
+            echo phy0tpt > /sys/class/leds/ath9k-phy0/trigger 2>/dev/null || true
+        fi
+    fi
+}
+
+write_status_file() {
+    cat > "$STATUS_FILE" <<EOF
+TIME=$(date '+%Y-%m-%d %H:%M:%S')
+SCENARIO=$1
+MODE=$2
+TRM_UP=$3
+LTE_ACTIVE=$4
+LTE_CONN=$5
+LTE_BARS=$6
+WAN_UP=$7
+LAN_CABLE=$8
+WIFI_AP=$9
+EOF
+}
+
+emit_sig_files() {
+    local bars="$1"
+    if [ "$bars" -ge 1 ]; then echo "${PKT_DIR}/sig1_1"; else echo "${PKT_DIR}/sig1_0"; fi
+    if [ "$bars" -ge 2 ]; then echo "${PKT_DIR}/sig2_1"; else echo "${PKT_DIR}/sig2_0"; fi
+    if [ "$bars" -ge 3 ]; then
+        echo "${PKT_DIR}/sig3a_1"
+        echo "${PKT_DIR}/sig3b_1"
+    else
+        echo "${PKT_DIR}/sig3a_0"
+        echo "${PKT_DIR}/sig3b_0"
+    fi
+}
+
+RF_STATE_FILE="/tmp/hh40v_lte_rf.state"
+
+run_socket_loop() {
+    local start_usb="$1"
+    local tick=0 phase=0 cur_usb="" up_raw=""
+    local trm_up=0 wan_up=0 wan_car=0 lan_cable=0 wifi_ap=0 lte_active=0 force_lte=0
+    local lte_conn=0 lte_bars=0 last_rf_poll=0 now_sec=0
+    local no_uplink_since="" prev_trm=0 prev_wan=0
+    local scenario="6_OFFLINE_WIFI" mode="auto"
+    local pwr_f netb_f netr_f lan_val wan_val sig_val wifi_val
+    local last_lan="" last_wan="" last_sig=""
+    local status_sig="" last_status_sig="" last_status_ts=0
+    local ack_ticks=0 ack_type=""
+    local pkts="" sleep_pid="" rf_pid="" rf_res=""
+
+    trap '[ -n "$sleep_pid" ] && kill "$sleep_pid" 2>/dev/null || true; exit 0' INT TERM
+
+    echo none > /sys/class/leds/blue:wifi/trigger 2>/dev/null || true
+
+    while true; do
+        read -r cur_usb < /sys/class/net/usb0/ifindex 2>/dev/null || return 0
+        [ "$cur_usb" = "$start_usb" ] || return 0
+
+        phase=$((tick % 2))
+
+        if [ "$phase" -eq 0 ]; then
+            read -r up_raw _ < /proc/uptime 2>/dev/null || up_raw="0"
+            now_sec="${up_raw%%.*}"
+
+            if [ -f "$DISABLED_FLAG" ]; then
+                mode="off"
+            else
+                mode="auto"
+            fi
+
+            if [ -f "$LTE_MANUAL_OFF" ] || [ -f "$LTE_DISABLED_FLAG" ]; then
+                lte_active=0
+            else
+                lte_active=1
+            fi
+            [ -f "$FORCE_LTE_FLAG" ] && force_lte=1 || force_lte=0
+
+            if [ "$ack_ticks" -eq 0 ] && [ -r "$ACK_FILE" ]; then
+                read -r ack_type < "$ACK_FILE" 2>/dev/null || ack_type="unlock"
+                rm -f "$ACK_FILE"
+                ack_ticks=2
+            fi
+
+            if [ $((tick % 4)) -eq 0 ]; then
+                read -r wan_car < /sys/class/net/eth0/carrier 2>/dev/null || wan_car=0
+                [ "$wan_car" = "1" ] || wan_car=0
+                [ -d /sys/class/net/phy0-ap0 ] && wifi_ap=1 || wifi_ap=0
+
+                if ubus call network.interface.trm_wwan status 2>/dev/null | grep -q '"up": true' \
+                   && ip route 2>/dev/null | grep -q 'dev phy0-sta0'; then
+                    trm_up=1
+                else
+                    trm_up=0
+                fi
+
+                if [ "$wan_car" = "1" ] && ubus call network.interface.wan status 2>/dev/null | grep -q '"up": true'; then
+                    wan_up=1
+                else
+                    wan_up=0
+                fi
+
+                if swconfig dev switch0 show 2>/dev/null | grep -qE 'link: port:[1-4] .*link:up'; then
+                    lan_cable=1
+                else
+                    lan_cable=0
+                fi
+
+                # Auto-sleep LTE when Prio 1 (Travelmate) or Prio 3-5 (Cable-WAN) comes up (unless Force-LTE override active)
+                if [ "$force_lte" = "0" ]; then
+                    if [ "$trm_up" = "1" ] && [ "$prev_trm" = "0" ] && [ "$lte_active" = "1" ]; then
+                        log_msg "Travelmate verbunden (Prio 1) -> schalte LTE schlafen"
+                        /usr/bin/hh40v-wps-lte auto-off >/dev/null 2>&1 &
+                        lte_active=0
+                        lte_conn=0
+                    elif [ "$wan_up" = "1" ] && [ "$prev_wan" = "0" ] && [ "$lte_active" = "1" ]; then
+                        log_msg "Kabel-WAN verbunden -> schalte LTE schlafen"
+                        /usr/bin/hh40v-wps-lte auto-off >/dev/null 2>&1 &
+                        lte_active=0
+                        lte_conn=0
+                    fi
+                fi
+                prev_trm="$trm_up"
+                prev_wan="$wan_up"
+
+                # 45s Failover: if Prio 1 (trm_up) & Cable-WAN fail and LTE not manually locked off
+                if [ "$trm_up" = "0" ] && [ "$wan_up" = "0" ]; then
+                    if [ "$lte_active" = "0" ] && [ ! -f "$LTE_MANUAL_OFF" ]; then
+                        if [ -z "$no_uplink_since" ]; then
+                            no_uplink_since="$now_sec"
+                            log_msg "Kein WLAN/Kabel-Uplink: starte ${FAILOVER_SEC}s LTE-Failover-Timer"
+                        elif [ $((now_sec - no_uplink_since)) -ge "$FAILOVER_SEC" ]; then
+                            log_msg "${FAILOVER_SEC}s ohne WLAN/Kabel-Uplink -> starte LTE automatisch (Prio 2)"
+                            /usr/bin/hh40v-wps-lte auto-on >/dev/null 2>&1 &
+                            no_uplink_since=""
+                            lte_active=1
+                        fi
+                    else
+                        no_uplink_since=""
+                    fi
+                else
+                    no_uplink_since=""
+                fi
+            fi
+
+            # Poll modem registration & CSQ in background every 6s when LTE is active
+            if [ "$lte_active" = "1" ]; then
+                if [ -r "$RF_STATE_FILE" ]; then
+                    read -r lte_conn lte_bars < "$RF_STATE_FILE" 2>/dev/null || true
+                    [ -n "$lte_conn" ] || lte_conn=0
+                    [ -n "$lte_bars" ] || lte_bars=0
+                fi
+                if [ $((now_sec - last_rf_poll)) -ge 6 ] || [ "$last_rf_poll" -eq 0 ]; then
+                    if [ -z "$rf_pid" ] || ! kill -0 "$rf_pid" 2>/dev/null; then
+                        (
+                            rf_res="$(poll_lte_rf_info)"
+                            [ "$rf_res" != "KEEP" ] && [ -n "$rf_res" ] && printf '%s\n' "$rf_res" > "$RF_STATE_FILE"
+                        ) >/dev/null 2>&1 &
+                        rf_pid=$!
+                        last_rf_poll="$now_sec"
+                    fi
+                fi
+            else
+                lte_conn=0
+                lte_bars=0
+                last_rf_poll=0
+                [ -f "$RF_STATE_FILE" ] && rm -f "$RF_STATE_FILE"
+            fi
+
+            # Determine active scenario (1..8; Force-LTE overrides Prio 1)
+            if [ "$force_lte" = "1" ] && [ "$lte_active" = "1" ]; then
+                if [ "$lte_conn" = "1" ]; then
+                    scenario="2_LTE_ONLINE"
+                else
+                    scenario="2_LTE_CONNECTING"
+                fi
+            elif [ "$trm_up" = "1" ]; then
+                scenario="1_PARASIT"
+            elif [ "$lte_active" = "1" ]; then
+                if [ "$lte_conn" = "1" ]; then
+                    scenario="2_LTE_ONLINE"
+                else
+                    scenario="2_LTE_CONNECTING"
+                fi
+            elif [ "$wan_up" = "1" ]; then
+                if [ "$wifi_ap" = "1" ] && [ "$lan_cable" = "1" ]; then
+                    scenario="5_WAN_LAN_WIFI"
+                elif [ "$wifi_ap" = "1" ]; then
+                    scenario="3_WAN_WIFI"
+                else
+                    scenario="4_WAN_LAN"
+                fi
+            else
+                if [ "$wifi_ap" = "1" ] && [ "$lan_cable" = "1" ]; then
+                    scenario="8_OFFLINE_LAN_WIFI"
+                elif [ "$lan_cable" = "1" ]; then
+                    scenario="7_OFFLINE_LAN"
+                else
+                    scenario="6_OFFLINE_WIFI"
+                fi
+            fi
+
+            status_sig="${scenario}_${mode}_${trm_up}_${lte_active}_${lte_conn}_${lte_bars}_${wan_up}_${lan_cable}_${wifi_ap}_${force_lte}"
+            if [ "$status_sig" != "$last_status_sig" ] || [ $((now_sec - last_status_ts)) -ge 30 ]; then
+                write_status_file "$scenario" "$mode" "$trm_up" "$lte_active" "$lte_conn" "$lte_bars" "$wan_up" "$lan_cable" "$wifi_ap"
+                last_status_sig="$status_sig"
+                last_status_ts="$now_sec"
+            fi
+        fi
+
+        # Select LED values for current phase (0=ON, 1=OFF)
+        pwr_f="${PKT_DIR}/pwr_0"
+        netb_f="${PKT_DIR}/net_b_0"
+        netr_f="${PKT_DIR}/net_r_0"
+        lan_val=0
+        wan_val=0
+        sig_val=0
+        wifi_val=0
+
+        if [ "$mode" != "off" ]; then
+            [ "$wan_car" = "1" ] && wan_val=1
+
+            case "$scenario" in
+                1_PARASIT)
+                    if [ "$phase" -eq 0 ]; then
+                        pwr_f="${PKT_DIR}/pwr_1"
+                        netb_f="${PKT_DIR}/net_b_1"
+                        wifi_val="$wifi_ap"
+                    else
+                        [ "$lan_cable" = "1" ] && lan_val=1
+                    fi
+                    ;;
+                2_LTE_CONNECTING)
+                    if [ "$phase" -eq 0 ]; then
+                        pwr_f="${PKT_DIR}/pwr_1"
+                        netr_f="${PKT_DIR}/net_r_1"
+                        wifi_val="$wifi_ap"
+                    else
+                        [ "$lan_cable" = "1" ] && lan_val=1
+                    fi
+                    ;;
+                2_LTE_ONLINE)
+                    if [ "$phase" -eq 0 ]; then
+                        pwr_f="${PKT_DIR}/pwr_1"
+                        netb_f="${PKT_DIR}/net_b_1"
+                        wifi_val="$wifi_ap"
+                        sig_val="$lte_bars"
+                    else
+                        [ "$lan_cable" = "1" ] && lan_val=1
+                    fi
+                    ;;
+                3_WAN_WIFI|4_WAN_LAN|5_WAN_LAN_WIFI)
+                    if [ "$phase" -eq 0 ]; then
+                        netb_f="${PKT_DIR}/net_b_1"
+                        lan_val=1
+                        wifi_val="$wifi_ap"
+                    fi
+                    ;;
+                6_OFFLINE_WIFI)
+                    if [ "$phase" -eq 0 ]; then
+                        wifi_val="$wifi_ap"
+                    else
+                        [ "$lan_cable" = "1" ] && lan_val=1
+                    fi
+                    ;;
+                7_OFFLINE_LAN)
+                    if [ "$phase" -eq 0 ]; then
+                        lan_val=1
+                    fi
+                    ;;
+                8_OFFLINE_LAN_WIFI)
+                    if [ "$phase" -eq 0 ]; then
+                        wifi_val="$wifi_ap"
+                        lan_val=1
+                    fi
+                    ;;
+            esac
+
+            if [ "$phase" -eq 0 ] && [ "$ack_ticks" -gt 0 ]; then
+                if [ "$ack_type" = "lock" ]; then
+                    netb_f="${PKT_DIR}/net_b_0"
+                    netr_f="${PKT_DIR}/net_r_1"
+                else
+                    sig_val=3
+                fi
+                ack_ticks=$((ack_ticks - 1))
+            fi
+        fi
+
+        # Build minimal packet list for this tick (avoid sending redundant ethWanStatus/sig commands)
+        pkts="$pwr_f $netr_f $netb_f"
+        if [ "$sig_val" != "$last_sig" ] || [ "$lte_active" = "1" ]; then
+            pkts="$pkts $(emit_sig_files "$sig_val")"
+            last_sig="$sig_val"
+        fi
+        if [ "$lan_val" != "$last_lan" ]; then
+            pkts="$pkts ${PKT_DIR}/lan_${lan_val}"
+            last_lan="$lan_val"
+        fi
+        if [ "$wan_val" != "$last_wan" ]; then
+            pkts="$pkts ${PKT_DIR}/wan_${wan_val}"
+            last_wan="$wan_val"
+        fi
+
+        echo "$wifi_val" > /sys/class/leds/blue:wifi/brightness 2>/dev/null || true
+        cat $pkts 2>/dev/null || return 0
+
+        tick=$((tick + 1))
+        sleep 1 &
+        sleep_pid=$!
+        wait "$sleep_pid" 2>/dev/null || return 0
+        sleep_pid=""
+    done
+}
+
+FIFO_PATH="/tmp/hh40v-front-led.fifo"
+DAEMON_PIDS_FILE="/tmp/hh40v-front-led.pids"
+LOOP_PID=""
+SOCAT_PID=""
+
+kill_stale_daemons() {
+    local p
+    if [ -f "$DAEMON_PIDS_FILE" ]; then
+        for p in $(cat "$DAEMON_PIDS_FILE" 2>/dev/null); do
+            [ -n "$p" ] && [ "$p" != "$$" ] && kill "$p" 2>/dev/null || true
+        done
+        rm -f "$DAEMON_PIDS_FILE"
+    fi
+}
+
+cleanup_exit() {
+    [ -n "$LOOP_PID" ] && kill "$LOOP_PID" 2>/dev/null || true
+    [ -n "$SOCAT_PID" ] && kill "$SOCAT_PID" 2>/dev/null || true
+    wait "$LOOP_PID" 2>/dev/null || true
+    wait "$SOCAT_PID" 2>/dev/null || true
+    rm -f "$FIFO_PATH" "$DAEMON_PIDS_FILE"
+    apply_qca_leds on
+    exit 0
+}
+
+cmd_daemon() {
+    local cur_usb wait_pid=""
+    kill_stale_daemons
+    trap cleanup_exit INT TERM
+    build_pkt_cache
+    log_msg "8-Szenarien-Daemon gestartet (Failover=${FAILOVER_SEC}s, Ziel=${MODEM_IP}:${MODEM_PORT})"
+
+    while true; do
+        cur_usb="$(cat /sys/class/net/usb0/ifindex 2>/dev/null || echo "")"
+        if [ -z "$cur_usb" ]; then
+            sleep 2 &
+            wait_pid=$!
+            wait "$wait_pid" 2>/dev/null || true
+            continue
+        fi
+        rm -f "$FIFO_PATH"
+        mkfifo "$FIFO_PATH"
+        socat -T 5 - "TCP:${MODEM_IP}:${MODEM_PORT},connect-timeout=2" < "$FIFO_PATH" >/dev/null 2>&1 &
+        SOCAT_PID=$!
+        run_socket_loop "$cur_usb" > "$FIFO_PATH" &
+        LOOP_PID=$!
+        printf '%s %s %s\n' "$$" "$LOOP_PID" "$SOCAT_PID" > "$DAEMON_PIDS_FILE"
+
+        wait "$LOOP_PID" 2>/dev/null || true
+        kill "$LOOP_PID" "$SOCAT_PID" 2>/dev/null || true
+        wait "$LOOP_PID" "$SOCAT_PID" 2>/dev/null || true
+        LOOP_PID=""
+        SOCAT_PID=""
+        rm -f "$FIFO_PATH"
+
+        sleep 1 &
+        wait_pid=$!
+        wait "$wait_pid" 2>/dev/null || true
+    done
+}
+
+send_single_pkt() {
+    local f="$1"
+    [ -f "$f" ] || build_pkt_cache
+    (cat "$f"; sleep 1) | socat -T 1 - "TCP:${MODEM_IP}:${MODEM_PORT},connect-timeout=2" 2>/dev/null | tr -cd ' -~' | grep -q '"result"'
+}
+
+case "${1:-daemon}" in
+    daemon)
+        cmd_daemon
+        ;;
+    sync)
+        build_pkt_cache
+        lan="$(get_lan_link)"
+        wan="$(get_wan_carrier)"
+        send_single_pkt "${PKT_DIR}/lan_${lan}" || true
+        send_single_pkt "${PKT_DIR}/wan_${wan}" || true
+        ;;
+    set-lan)
+        build_pkt_cache
+        send_single_pkt "${PKT_DIR}/lan_${2:-1}"
+        ;;
+    set-wan)
+        build_pkt_cache
+        send_single_pkt "${PKT_DIR}/wan_${2:-1}"
+        ;;
+    leds)
+        case "${2:-}" in
+            off)
+                mkdir -p /etc/hh40v
+                touch "$DISABLED_FLAG"
+                apply_qca_leds off
+                log_msg "LEDs ausgeschaltet (Nachtmodus)."
+                ;;
+            on)
+                rm -f "$DISABLED_FLAG"
+                apply_qca_leds on
+                log_msg "LEDs eingeschaltet."
+                ;;
+            toggle)
+                if [ -f "$DISABLED_FLAG" ]; then
+                    rm -f "$DISABLED_FLAG"
+                    apply_qca_leds on
+                    log_msg "LEDs eingeschaltet (Toggle)."
+                else
+                    mkdir -p /etc/hh40v
+                    touch "$DISABLED_FLAG"
+                    apply_qca_leds off
+                    log_msg "LEDs ausgeschaltet (Toggle/Nachtmodus)."
+                fi
+                ;;
+            *)
+                echo "Usage: $0 leds {on|off|toggle}" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+    status)
+        echo "LAN_LINK=$(get_lan_link) WAN_CARRIER=$(get_wan_carrier) WAN_UP=$(get_wan_up) TRM_UP=$(get_trm_up)"
+        [ -f "$STATUS_FILE" ] && cat "$STATUS_FILE"
+        ;;
+    *)
+        echo "Usage: $0 {daemon|sync|status|set-lan <0|1>|set-wan <0|1>|leds <on|off|toggle>}" >&2
+        exit 1
+        ;;
+esac

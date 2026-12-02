@@ -1,0 +1,23 @@
+#!/bin/sh
+[ "$INTERFACE" = "LTE" ] || exit 0
+[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
+DR="$(uci -q get network.LTE.defaultroute 2>/dev/null || echo 0)"
+if [ "$DR" = "1" ] && [ ! -f /etc/hh40v/lte_disabled ] && [ ! -f /etc/hh40v/lte_manual_off ]; then
+    metric="30"
+    if [ -f /tmp/hh40v_force_lte ]; then
+        metric="5"
+        ip route del default dev usb0 metric 30 2>/dev/null || true
+    else
+        ip route del default dev usb0 metric 5 2>/dev/null || true
+    fi
+    src="$(ip -4 addr show dev usb0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n 1)"
+    if [ -n "$src" ]; then
+        ip route replace default via 192.168.225.1 dev usb0 proto static src "$src" metric "$metric" 2>/dev/null || true
+    else
+        ip route replace default via 192.168.225.1 dev usb0 proto static metric "$metric" 2>/dev/null || true
+    fi
+else
+    ip route del default dev usb0 metric 5 2>/dev/null || true
+    ip route del default dev usb0 metric 30 2>/dev/null || true
+    ip route del default dev usb0 2>/dev/null || true
+fi
